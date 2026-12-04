@@ -25,6 +25,7 @@ type jwksCorpus struct {
 		URLVariable            string `json:"urlVariable"`
 		InsecureHTTPVariable   string `json:"insecureHttpVariable"`
 		AudienceVariable       string `json:"audienceVariable"`
+		PolicyVariable         string `json:"policyVariable"`
 		FetchTimeoutSeconds    int64  `json:"fetchTimeoutSeconds"`
 		MaxBytes               int64  `json:"maxBytes"`
 		RefetchCooldownSeconds int64  `json:"refetchCooldownSeconds"`
@@ -33,12 +34,14 @@ type jwksCorpus struct {
 		MinMaxAgeSeconds       int64  `json:"minMaxAgeSeconds"`
 		MaxMaxAgeSeconds       int64  `json:"maxMaxAgeSeconds"`
 	} `json:"contract"`
-	Published string `json:"published"`
-	Vectors   []struct {
-		Name         string   `json:"name"`
-		Document     string   `json:"document"`
-		Expected     string   `json:"expected"`
-		ExpectedKids []string `json:"expectedKids"`
+	Published     string `json:"published"`
+	PublishedDual string `json:"publishedDual"`
+	Vectors       []struct {
+		Name                    string   `json:"name"`
+		Document                string   `json:"document"`
+		Expected                string   `json:"expected"`
+		ExpectedKids            []string `json:"expectedKids"`
+		ExpectedPostQuantumKids []string `json:"expectedPostQuantumKids"`
 	} `json:"vectors"`
 	CacheControl []struct {
 		CacheControl    *string `json:"cacheControl"`
@@ -64,10 +67,10 @@ func readJWKSCorpus(t *testing.T) jwksCorpus {
 	return corpus
 }
 
-func trustedKids(keys *TrustedProfileKeys) []string {
+func trustedKids(trusts func(kid string) bool) []string {
 	kids := []string{}
 	for _, kid := range []string{"1", "2", "3"} {
-		if keys.Has(kid) {
+		if trusts(kid) {
 			kids = append(kids, kid)
 		}
 	}
@@ -92,8 +95,14 @@ func TestJWKSContractEveryDocumentHasTheExpectedOutcome(t *testing.T) {
 			if err != nil {
 				t.Fatalf("err = %v, want valid", err)
 			}
-			if got := trustedKids(keys); !equalStrings(got, vector.ExpectedKids) {
+			if got := trustedKids(keys.Has); !equalStrings(got, vector.ExpectedKids) {
 				t.Errorf("kids = %v, want %v", got, vector.ExpectedKids)
+			}
+			if got := trustedKids(keys.HasPostQuantum); !equalStrings(got, vector.ExpectedPostQuantumKids) {
+				t.Errorf("post-quantum kids = %v, want %v", got, vector.ExpectedPostQuantumKids)
+			}
+			if want := len(vector.ExpectedKids) + len(vector.ExpectedPostQuantumKids); keys.Len() != want {
+				t.Errorf("len = %d, want %d", keys.Len(), want)
 			}
 		})
 	}
@@ -104,8 +113,24 @@ func TestJWKSContractPublishedDocumentTrustsKeysOneAndTwo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("published: %v", err)
 	}
-	if got := trustedKids(keys); !equalStrings(got, []string{"1", "2"}) {
+	if got := trustedKids(keys.Has); !equalStrings(got, []string{"1", "2"}) {
 		t.Errorf("kids = %v", got)
+	}
+	if got := trustedKids(keys.HasPostQuantum); len(got) != 0 {
+		t.Errorf("post-quantum kids = %v, want none", got)
+	}
+}
+
+func TestJWKSContractPublishedDualDocumentTrustsBothAlgorithmsOfEachKid(t *testing.T) {
+	keys, err := ParseTrustedProfileKeys([]byte(readJWKSCorpus(t).PublishedDual))
+	if err != nil {
+		t.Fatalf("publishedDual: %v", err)
+	}
+	if got := trustedKids(keys.Has); !equalStrings(got, []string{"1", "2"}) {
+		t.Errorf("kids = %v", got)
+	}
+	if got := trustedKids(keys.HasPostQuantum); !equalStrings(got, []string{"1", "2"}) {
+		t.Errorf("post-quantum kids = %v", got)
 	}
 }
 
@@ -120,6 +145,7 @@ func TestJWKSContractSettingsMatchTheGateway(t *testing.T) {
 		{"urlVariable", ProfileJWKSURLEnv, contract.URLVariable},
 		{"insecureHttpVariable", ProfileJWKSAllowInsecureHTTPEnv, contract.InsecureHTTPVariable},
 		{"audienceVariable", ProfileSignatureAudienceEnv, contract.AudienceVariable},
+		{"policyVariable", ProfileSignaturePolicyEnv, contract.PolicyVariable},
 		{"fetchTimeoutSeconds", ProfileJWKSFetchTimeout, seconds(contract.FetchTimeoutSeconds)},
 		{"maxBytes", int64(ProfileJWKSMaxBytes), contract.MaxBytes},
 		{"refetchCooldownSeconds", ProfileJWKSRefetchCooldown, seconds(contract.RefetchCooldownSeconds)},

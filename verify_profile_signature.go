@@ -2,7 +2,6 @@ package mycelium
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -21,6 +20,9 @@ import (
 //
 //   - x-mycelium-profile-signature is a compact JWS, alg EdDSA, with the key
 //     version as kid in the protected header;
+//   - x-mycelium-profile-signature-pq is a second compact JWS over the same
+//     claims, alg ML-DSA-65 (pure FIPS 204, empty context), required and read
+//     only under the dual policy;
 //   - claims {iat, ph, aud}: ph is the unpadded Base64URL SHA-256 of the exact
 //     x-mycelium-profile value; iat is checked against a symmetric, inclusive
 //     tolerance window; aud is compared with the configured audience
@@ -47,7 +49,7 @@ func ProfileHeaderHash(profileHeader string) string {
 }
 
 // signatureRules is one verification pass: the trusted keys at an instant,
-// the tolerance and the optional expected audience. Immutable. The
+// the tolerance, the optional expected audience and the policy. Immutable. The
 // JWKS-backed ProfileSignatureVerifier builds one per request from its
 // cached keys; the contract tests build one directly (with or without an
 // audience, so the shared vectors exercise both cases).
@@ -55,25 +57,41 @@ type signatureRules struct {
 	keys             *TrustedProfileKeys
 	toleranceSeconds uint64
 	expectedAudience *string
+	policy           ProfileSignaturePolicy
 }
 
-// verifyAt checks that signatureHeader authenticates profileHeader at
-// nowSeconds. It returns a *ProfileSignatureError with a stable Reason on
-// rejection and does not decode the profile.
-func (r signatureRules) verifyAt(profileHeader, signatureHeader string, nowSeconds uint64) error {
-	if profileHeader == "" {
+// verifyAt checks that the signature headers authenticate the profile header
+// at nowSeconds. The Ed25519 signature is always required and its reason
+// wins. Under the dual policy the ML-DSA-65 signature is required as well
+// and checked by the same rules against the same profile, audience and time
+// window; under classical it is ignored. It returns a *ProfileSignatureError
+// with a stable Reason on rejection and does not decode the profile.
+func (r signatureRules) verifyAt(headers SignedProfileHeaders, nowSeconds uint64) error {
+	if headers.Profile == "" {
 		return NewProfileSignatureError(ReasonMissingProfile)
 	}
 
-	parts, err := splitToken(signatureHeader)
+	if err := r.verifyToken(headers.Profile, headers.Signature, classicalScheme, nowSeconds); err != nil {
+		return err
+	}
+	if !r.policy.RequiresPostQuantum() {
+		return nil
+	}
+	return r.verifyToken(headers.Profile, headers.PostQuantumSignature, postQuantumScheme, nowSeconds)
+}
+
+// verifyToken checks that one signature header authenticates profileHeader:
+// the check both schemes share, in the precedence shared with every SDK.
+func (r signatureRules) verifyToken(profileHeader, signatureHeader string, scheme signatureScheme, nowSeconds uint64) error {
+	parts, err := splitToken(signatureHeader, scheme)
 	if err != nil {
 		return err
 	}
-	key, err := r.selectKey(parts[0])
+	isAuthentic, err := r.selectKey(parts[0], scheme)
 	if err != nil {
 		return err
 	}
-	payload, err := verifySegments(parts, key)
+	payload, err := verifySegments(parts, isAuthentic)
 	if err != nil {
 		return err
 	}
@@ -84,14 +102,14 @@ func (r signatureRules) verifyAt(profileHeader, signatureHeader string, nowSecon
 	return r.checkClaims(claims, profileHeader, nowSeconds)
 }
 
-// verifyAndDecodeAt verifies the signature, then decodes the profile
+// verifyAndDecodeAt verifies the signatures, then decodes the profile
 // (invalid_profile when the authenticated header does not decode).
-func (r signatureRules) verifyAndDecodeAt(profileHeader, signatureHeader string, nowSeconds uint64) (*Profile, error) {
-	if err := r.verifyAt(profileHeader, signatureHeader, nowSeconds); err != nil {
+func (r signatureRules) verifyAndDecodeAt(headers SignedProfileHeaders, nowSeconds uint64) (*Profile, error) {
+	if err := r.verifyAt(headers, nowSeconds); err != nil {
 		return nil, err
 	}
 
-	profile, err := DecodeAndDecompressProfileFromBase64(profileHeader)
+	profile, err := DecodeAndDecompressProfileFromBase64(headers.Profile)
 	if err != nil {
 		return nil, NewProfileSignatureError(ReasonInvalidProfile)
 	}
@@ -102,13 +120,13 @@ func currentSeconds() uint64 {
 	return uint64(time.Now().Unix())
 }
 
-func splitToken(signatureHeader string) ([]string, error) {
+func splitToken(signatureHeader string, scheme signatureScheme) ([]string, error) {
 	if signatureHeader == "" {
-		return nil, NewProfileSignatureError(ReasonMissingSignature)
+		return nil, NewProfileSignatureError(scheme.missingReason())
 	}
 
 	parts := strings.Split(signatureHeader, ".")
-	if len(signatureHeader) > MaxProfileSignatureBytes || len(parts) != 3 {
+	if len(signatureHeader) > scheme.maxBytes() || len(parts) != 3 {
 		return nil, NewProfileSignatureError(ReasonMalformedSignature)
 	}
 	return parts, nil
@@ -148,13 +166,15 @@ func stringMember(members map[string]json.RawMessage, name string) (string, bool
 	return value, true
 }
 
-func (r signatureRules) selectKey(headerSegment string) (ed25519.PublicKey, error) {
+// selectKey returns the signature check of the trusted key named by a
+// protected header that carries the scheme's algorithm and nothing unsafe.
+func (r signatureRules) selectKey(headerSegment string, scheme signatureScheme) (func(message, signature []byte) bool, error) {
 	header, ok := decodeObject(headerSegment)
 	if !ok {
 		return nil, NewProfileSignatureError(ReasonMalformedSignature)
 	}
 
-	if alg, ok := stringMember(header, "alg"); !ok || alg != "EdDSA" {
+	if alg, ok := stringMember(header, "alg"); !ok || alg != scheme.algorithm() {
 		return nil, NewProfileSignatureError(ReasonUnsupportedAlgorithm)
 	}
 	for _, member := range forbiddenHeaderMembers {
@@ -164,14 +184,14 @@ func (r signatureRules) selectKey(headerSegment string) (ed25519.PublicKey, erro
 	}
 
 	kid, ok := stringMember(header, "kid")
-	key, trusted := r.keys.keyFor(kid)
+	isAuthentic, trusted := r.keys.signatureCheckFor(kid, scheme)
 	if !ok || !trusted {
 		return nil, NewProfileSignatureError(ReasonUnknownKey)
 	}
-	return key, nil
+	return isAuthentic, nil
 }
 
-func verifySegments(parts []string, key ed25519.PublicKey) ([]byte, error) {
+func verifySegments(parts []string, isAuthentic func(message, signature []byte) bool) ([]byte, error) {
 	payload, err := decodeSegment(parts[1])
 	if err != nil {
 		return nil, NewProfileSignatureError(ReasonMalformedSignature)
@@ -181,8 +201,7 @@ func verifySegments(parts []string, key ed25519.PublicKey) ([]byte, error) {
 		return nil, NewProfileSignatureError(ReasonMalformedSignature)
 	}
 
-	message := []byte(parts[0] + "." + parts[1])
-	if len(signature) != ed25519.SignatureSize || !ed25519.Verify(key, message, signature) {
+	if !isAuthentic([]byte(parts[0]+"."+parts[1]), signature) {
 		return nil, NewProfileSignatureError(ReasonInvalidSignature)
 	}
 	return payload, nil

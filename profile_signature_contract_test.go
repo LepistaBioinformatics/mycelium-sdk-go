@@ -81,6 +81,7 @@ func vectorRules(t *testing.T, corpus signatureCorpus, vector signatureVector) s
 		keys:             keys,
 		toleranceSeconds: vector.ToleranceSeconds,
 		expectedAudience: vector.ExpectedAudience,
+		policy:           ProfileSignaturePolicyClassical,
 	}
 }
 
@@ -104,7 +105,7 @@ func TestContractEveryVectorHasTheExpectedOutcome(t *testing.T) {
 	for _, vector := range corpus.Vectors {
 		t.Run(vector.Name, func(t *testing.T) {
 			_, err := vectorRules(t, corpus, vector).verifyAndDecodeAt(
-				vector.ProfileHeader, vector.Signature, vector.NowSeconds)
+				SignedProfileHeaders{Profile: vector.ProfileHeader, Signature: vector.Signature}, vector.NowSeconds)
 
 			if got := outcomeOf(err); got != vector.Expected {
 				t.Errorf("outcome = %s, want %s", got, vector.Expected)
@@ -118,7 +119,7 @@ func TestContractValidVectorDecodesTheSignedAccount(t *testing.T) {
 	vector := corpus.Vectors[0]
 
 	profile, err := vectorRules(t, corpus, vector).verifyAndDecodeAt(
-		vector.ProfileHeader, vector.Signature, vector.NowSeconds)
+		SignedProfileHeaders{Profile: vector.ProfileHeader, Signature: vector.Signature}, vector.NowSeconds)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}

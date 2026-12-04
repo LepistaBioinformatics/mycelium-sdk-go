@@ -62,6 +62,85 @@ func TestEnforcementRefusesWithGenericDetails(t *testing.T) {
 	}
 }
 
+func dualHeader(headers SignedProfileHeaders) http.Header {
+	header := signedHeader(headers.Profile, headers.Signature)
+	header.Set(DefaultProfileSignaturePQKey, headers.PostQuantumSignature)
+	return header
+}
+
+func dualEnforcementVerifier(t *testing.T) *ProfileSignatureVerifier {
+	t.Helper()
+	gateway := newFakeGateway(t, 10*time.Minute, 1)
+	gateway.publishPostQuantum(1)
+	return gateway.verifierWithPolicy(t, 0, ProfileSignaturePolicyDual)
+}
+
+func TestEnforcementDualAcceptsBothGatewaySignatures(t *testing.T) {
+	outcome := EnforceProfileSignature(context.Background(), dualHeader(dualSignedHeaders(t, 1, 1)), dualEnforcementVerifier(t))
+
+	if !outcome.Enabled || outcome.Profile == nil || outcome.Reason != "" {
+		t.Fatalf("outcome = %+v, want accepted", outcome)
+	}
+}
+
+func TestEnforcementDualRefusesWithTheContractReason(t *testing.T) {
+	headers := dualSignedHeaders(t, 1, 1)
+	cases := map[string]http.Header{}
+
+	cases[ReasonMissingPostQuantumSignature] = signedHeader(headers.Profile, headers.Signature)
+
+	empty := dualHeader(headers)
+	empty.Set(DefaultProfileSignaturePQKey, "")
+	cases[ReasonMissingPostQuantumSignature+"|empty"] = empty
+
+	duplicated := dualHeader(headers)
+	duplicated.Add(DefaultProfileSignaturePQKey, headers.PostQuantumSignature)
+	cases[ReasonDuplicateHeader] = duplicated
+
+	folded := dualHeader(headers)
+	folded.Set(DefaultProfileSignaturePQKey, headers.PostQuantumSignature+", "+headers.PostQuantumSignature)
+	cases[ReasonDuplicateHeader+"|folded"] = folded
+
+	classicalInPostQuantumHeader := dualHeader(headers)
+	classicalInPostQuantumHeader.Set(DefaultProfileSignaturePQKey, headers.Signature)
+	cases[ReasonUnsupportedAlgorithm] = classicalInPostQuantumHeader
+
+	// The Ed25519 header is verified first and its reason wins.
+	classicalMissing := dualHeader(headers)
+	classicalMissing.Del(DefaultProfileSignatureKey)
+	cases[ReasonMissingSignature] = classicalMissing
+
+	classicalInvalidWithoutPostQuantum := signedHeader(headers.Profile+"A", headers.Signature)
+	cases[ReasonProfileHashMismatch] = classicalInvalidWithoutPostQuantum
+
+	for name, header := range cases {
+		want, _, _ := strings.Cut(name, "|")
+		outcome := EnforceProfileSignature(context.Background(), header, dualEnforcementVerifier(t))
+		if outcome.Status != http.StatusForbidden || outcome.Reason != want ||
+			outcome.Detail != SignatureRejectionDetail || outcome.Profile != nil {
+			t.Errorf("%s: outcome = %+v", name, outcome)
+		}
+	}
+}
+
+func TestEnforcementClassicalNeverReadsThePostQuantumHeader(t *testing.T) {
+	profileHeader, signature := signedPair(t, 1)
+
+	garbage := signedHeader(profileHeader, signature)
+	garbage.Set(DefaultProfileSignaturePQKey, "garbage")
+
+	duplicated := signedHeader(profileHeader, signature)
+	duplicated.Add(DefaultProfileSignaturePQKey, "garbage")
+	duplicated.Add(DefaultProfileSignaturePQKey, "garbage")
+
+	for name, header := range map[string]http.Header{"garbage": garbage, "duplicated": duplicated} {
+		outcome := EnforceProfileSignature(context.Background(), header, enforcementVerifier(t))
+		if !outcome.Enabled || outcome.Profile == nil || outcome.Reason != "" {
+			t.Errorf("%s: outcome = %+v, want accepted", name, outcome)
+		}
+	}
+}
+
 func TestEnforcementRefusesAnotherAudience(t *testing.T) {
 	gateway := newFakeGateway(t, 10*time.Minute, 1)
 	verifier, err := LoadProfileSignatureVerifierFromEnv(map[string]string{

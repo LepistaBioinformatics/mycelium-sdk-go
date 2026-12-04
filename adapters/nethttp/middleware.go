@@ -73,7 +73,10 @@ func (c *config) enforceSignature(ctx context.Context, header http.Header) mycel
 // When signature verification is enabled (MYCELIUM_JWKS_URL or an explicit
 // verifier), the profile is authenticated first in every
 // environment: a rejected signature answers 403 and a configuration or
-// internal error 500, both with generic details.
+// internal error 500, both with generic details. The request headers are
+// handed to mycelium.EnforceProfileSignature, which also reads and requires
+// x-mycelium-profile-signature-pq under MYC_PROFILE_SIGNATURE_POLICY=dual and
+// never reads it under the default classical policy.
 func Middleware(opts ...Option) func(http.Handler) http.Handler {
 	cfg := &config{}
 	for _, o := range opts {

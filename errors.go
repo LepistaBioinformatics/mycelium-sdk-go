@@ -88,18 +88,21 @@ const (
 // Stable, log-safe rejection reasons. Every verifier (gateway contract,
 // Python, JavaScript, Rust, Go) reports the same reason for the same input.
 const (
-	ReasonMissingProfile          = "missing_profile"
-	ReasonMissingSignature        = "missing_signature"
-	ReasonDuplicateHeader         = "duplicate_header"
-	ReasonMalformedSignature      = "malformed_signature"
-	ReasonUnsupportedAlgorithm    = "unsupported_algorithm"
-	ReasonUnknownKey              = "unknown_key"
-	ReasonInvalidSignature        = "invalid_signature"
-	ReasonInvalidClaims           = "invalid_claims"
-	ReasonTimestampOutOfTolerance = "timestamp_out_of_tolerance"
-	ReasonProfileHashMismatch     = "profile_hash_mismatch"
-	ReasonAudienceMismatch        = "audience_mismatch"
-	ReasonInvalidProfile          = "invalid_profile"
+	ReasonMissingProfile   = "missing_profile"
+	ReasonMissingSignature = "missing_signature"
+	// ReasonMissingPostQuantumSignature is reported under the dual policy
+	// when x-mycelium-profile-signature-pq is absent or empty.
+	ReasonMissingPostQuantumSignature = "missing_post_quantum_signature"
+	ReasonDuplicateHeader             = "duplicate_header"
+	ReasonMalformedSignature          = "malformed_signature"
+	ReasonUnsupportedAlgorithm        = "unsupported_algorithm"
+	ReasonUnknownKey                  = "unknown_key"
+	ReasonInvalidSignature            = "invalid_signature"
+	ReasonInvalidClaims               = "invalid_claims"
+	ReasonTimestampOutOfTolerance     = "timestamp_out_of_tolerance"
+	ReasonProfileHashMismatch         = "profile_hash_mismatch"
+	ReasonAudienceMismatch            = "audience_mismatch"
+	ReasonInvalidProfile              = "invalid_profile"
 )
 
 // ProfileSignatureError is raised when a profile signature fails
