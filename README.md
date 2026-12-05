@@ -12,9 +12,13 @@ contract (`perm` serialized as `"read"`/`"write"`).
 
 ## Requirements
 
-- Go **>= 1.23**
+- Go **>= 1.25** (raised from 1.23 in `v0.2.0`: the ML-DSA-65 verifier,
+  [`filippo.io/mldsa`](https://pkg.go.dev/filippo.io/mldsa), requires `go 1.25.0`; the `gin`
+  and `echo` adapter modules already required it)
 - ZSTD via [`github.com/klauspost/compress`](https://github.com/klauspost/compress) (pure
   Go, no cgo)
+- ML-DSA-65 (FIPS 204) signature verification via `filippo.io/mldsa` (pure Go, no cgo, no
+  transitive dependencies; see the [changelog](#changelog) for why it is needed)
 
 ## Install
 
@@ -165,7 +169,9 @@ If your service can be reached without going through the gateway, enable verific
 forged `x-mycelium-profile` headers are rejected. The gateway signs the exact profile header
 with Ed25519 (`x-mycelium-profile-signature`, compact JWS) and publishes its public keys as a
 JWKS at `/.well-known/mycelium-profile-jwks.json`. The SDK downloads them, caches them and
-verifies every signature locally, using only the Go standard library.
+verifies every signature locally. A gateway running with `postQuantumSignatures = "dual"`
+signs the same profile a second time with ML-DSA-65 (`x-mycelium-profile-signature-pq`); see
+[Post-quantum (dual) signatures](#post-quantum-dual-signatures).
 
 Point the SDK at the gateway JWKS **after** the gateway is already signing:
 
@@ -179,6 +185,7 @@ export MYC_PROFILE_SIGNATURE_AUDIENCE=billing-api  # required: this service's na
 | `MYCELIUM_JWKS_URL` | Where the gateway JWKS is. Either the complete endpoint (`https://mycelium.example.com/.well-known/mycelium-profile-jwks.json`) or just the gateway address (`mycelium.example.com`, `https://mycelium.example.com/prod`), to which `/.well-known/mycelium-profile-jwks.json` is appended. `https://` is assumed when no scheme is given. Setting it enables verification |
 | `MYC_PROFILE_SIGNATURE_AUDIENCE` | **Required** when `MYCELIUM_JWKS_URL` is set. The `aud` claim must equal it |
 | `MYC_PROFILE_SIGNATURE_TOLERANCE_SECONDS` | Optional. Accepted clock difference, an integer from `1` to `300`, default `60` |
+| `MYC_PROFILE_SIGNATURE_POLICY` | Optional. `classical` (default) requires the Ed25519 signature only; `dual` also requires the ML-DSA-65 one. Any other value is a configuration error |
 | `MYCELIUM_JWKS_ALLOW_INSECURE_HTTP` | Local development only. `true` accepts an `http://` URL (logs a warning) |
 
 Configure at startup so an invalid value stops the service:
@@ -224,26 +231,74 @@ Key handling follows the gateway contract (`testdata/profile-signature/jwks-vect
   set stops being trusted 1 day after it expired, and requests then fail closed until a refresh
   succeeds;
 - while keys are cached, a request never waits for a refresh started by another request;
-- the fetch is bounded (5 seconds, 64 KiB, redirects never followed) and a set with private
-  material, another key type, a wrong key length or a non-canonical/repeated `kid` is refused
-  as a whole.
+- the fetch is bounded (5 seconds, 64 KiB, redirects never followed);
+- one `kid` names up to two keys, told apart by algorithm: Ed25519 (`kty: OKP`) and ML-DSA-65
+  (`kty: AKP`, `alg: ML-DSA-65`, RFC 9964). Each entry is read strictly, and an entry that is
+  not exactly one of the two forms (private material, another key type or parameter set, a
+  wrong key length, a non-canonical `kid`) is **skipped**, so the gateway can publish key
+  types this SDK does not know yet. A `kid` listed twice for the same algorithm is trusted
+  for neither. The document is refused only when it is not a key set or leaves no usable key.
 
 The JWKS URL comes only from configuration, never from a request.
 
 To verify outside an HTTP adapter:
 
 ```go
-profile, err := verifier.VerifyAndDecodeProfile(ctx, profileHeader, signatureHeader)
+profile, err := verifier.VerifyAndDecodeProfile(ctx, mycelium.SignedProfileHeaders{
+    Profile:              profileHeader,
+    Signature:            signatureHeader,
+    PostQuantumSignature: postQuantumSignatureHeader, // "" when absent; ignored under classical
+})
 var rejected *mycelium.ProfileSignatureError
 if errors.As(err, &rejected) {
-    // rejected.Reason: missing_signature, unknown_key, invalid_signature,
-    // timestamp_out_of_tolerance, profile_hash_mismatch, audience_mismatch, ...
+    // rejected.Reason: missing_signature, missing_post_quantum_signature, unknown_key,
+    // invalid_signature, timestamp_out_of_tolerance, profile_hash_mismatch,
+    // audience_mismatch, ...
 }
 ```
 
 The verifier is tested against the cross-language contract vectors produced by the gateway
-(`testdata/profile-signature/vectors.json` and `jwks-vectors.json`, copied byte for byte), the
-same corpus used by the Python, JavaScript and Rust verifiers.
+(`testdata/profile-signature/vectors.json`, `jwks-vectors.json` and `dual-vectors.json`,
+copied byte for byte), the same corpus used by the Python, JavaScript and Rust verifiers.
+
+### Post-quantum (dual) signatures
+
+With `postQuantumSignatures = "dual"` the gateway sends a second header next to the Ed25519
+one and publishes one ML-DSA-65 key per `kid` in the same JWKS:
+
+| Header | Algorithm | Max size |
+|---|---|---|
+| `x-mycelium-profile-signature` | `EdDSA` (Ed25519) | 4096 bytes |
+| `x-mycelium-profile-signature-pq` | `ML-DSA-65` (pure FIPS 204, empty context) | 8192 bytes |
+
+Both are compact JWS over the same `{iat, ph, aud}` claims. What the service requires is its
+own policy, never the request's choice:
+
+```bash
+export MYC_PROFILE_SIGNATURE_POLICY=dual   # default: classical
+```
+
+- `classical` (default): exactly the behavior of previous versions. The `-pq` header is
+  never read, so nothing it carries (garbage, duplicates) can refuse a request.
+- `dual`: the Ed25519 signature is verified first and its rejection reason wins; then the
+  `-pq` header is verified by the same rules against the same profile, audience and time
+  window, with the ML-DSA-65 key of its own `kid` (the two `kid`s need not be equal). An
+  absent or empty `-pq` header is rejected as `missing_post_quantum_signature`, a repeated
+  one as `duplicate_header`. Each header accepts one algorithm only: a signature can never
+  stand in for the other. An unknown `kid` in either header triggers the JWKS refetch
+  described above.
+
+ML-DSA-65 verification is always compiled in, so `dual` never falls back to `classical`; an
+invalid `MYC_PROFILE_SIGNATURE_POLICY` value stops `ConfigureProfileSignature` like any other
+invalid setting. The adapters need no change: they hand the request headers to the verifier.
+
+**Upgrade order** (each step is safe on its own):
+
+1. Upgrade every service to this SDK version, keeping the default `classical` policy. Older
+   SDK versions refuse the JWKS of a dual gateway as a whole, because it contains key types
+   they do not know.
+2. Switch the gateway to `postQuantumSignatures = "dual"`.
+3. Set `MYC_PROFILE_SIGNATURE_POLICY=dual` on each service.
 
 ## Error handling
 
@@ -256,7 +311,7 @@ All SDK errors embed `*MyceliumError` (`Message`, `Code`, `ExpTrue`) and support
 | `*InsufficientLicensesError` | `MYC00019` | `GetRelatedAccountOrError` when licensed resources are present but empty |
 | `*InsufficientPrivilegesError` | `MYC00019` | Any method requiring a privilege the profile lacks (carries `FilteringState`) |
 | `*ProfileSignatureError` | `MYC_PROFILE_SIGNATURE_INVALID` | Signature verification; carries a log-safe `Reason` |
-| `*ProfileSignatureConfigurationError` | `MYC_PROFILE_SIGNATURE_CONFIG_INVALID` | `ConfigureProfileSignature` / `LoadProfileSignatureVerifier` on an invalid setting; `Prefetch` on an unsafe JWKS |
+| `*ProfileSignatureConfigurationError` | `MYC_PROFILE_SIGNATURE_CONFIG_INVALID` | `ConfigureProfileSignature` / `LoadProfileSignatureVerifier` on an invalid setting; `Prefetch` on a JWKS with no usable key |
 
 ```go
 var decErr *mycelium.ProfileDecodingError
@@ -264,6 +319,46 @@ if errors.As(err, &decErr) {
     // handle a decode failure specifically
 }
 ```
+
+## Changelog
+
+### v0.2.0 (unreleased) — BREAKING
+
+Post-quantum (dual) profile signatures, matching gateway 11.
+
+- **BREAKING — tolerant JWKS.** `ParseTrustedProfileKeys` no longer refuses a document
+  because of one entry it cannot trust: such entries are skipped, a `kid` listed twice for
+  one algorithm is dropped, and the document is refused only when it is not a key set or
+  leaves no usable key. `TrustedProfileKeys.Len` counts the keys of both algorithms.
+- **BREAKING — verifier API.** `VerifyProfileSignature`, `VerifyProfileSignatureAt`,
+  `VerifyAndDecodeProfile` and `VerifyAndDecodeProfileAt` take a `SignedProfileHeaders` value
+  instead of the `profileHeader, signatureHeader` pair, so the post-quantum header travels
+  with the other two.
+- **BREAKING — minimum Go version 1.25** for the root module (was 1.23), required by the new
+  dependency. The `gin` and `echo` adapter modules already required Go 1.25.
+- **New dependency: `filippo.io/mldsa` v1.0.0.** Justification: the SDK must verify
+  ML-DSA-65 signatures and the Go standard library only gained `crypto/mldsa` in Go 1.27.
+  `filippo.io/mldsa` is the same implementation, extracted by its upstream author (Filippo
+  Valsorda) as a drop-in for older toolchains: on Go 1.27+ it is a type-alias wrapper around
+  `crypto/mldsa`, on Go 1.25 and 1.26 a standalone copy. It is pure Go and has no
+  dependencies of its own. Requiring Go 1.27 instead would have excluded Go 1.26, which is
+  still a supported release; `github.com/cloudflare/circl` needs the same Go 1.25 and brings
+  three transitive dependencies.
+- New: `x-mycelium-profile-signature-pq` (`DefaultProfileSignaturePQKey`), policy
+  `MYC_PROFILE_SIGNATURE_POLICY` (`ProfileSignaturePolicyEnv`, `ProfileSignaturePolicy`,
+  `ProfileSignatureVerifier.Policy`), reason `missing_post_quantum_signature`
+  (`ReasonMissingPostQuantumSignature`), `MaxProfileSignaturePQBytes`,
+  `TrustedProfileKeys.HasPostQuantum`, `ProfileSignatureVerifier.TrustsPostQuantumKey`.
+- New contract fixture `testdata/profile-signature/dual-vectors.json`; `jwks-vectors.json`
+  regenerated by the gateway.
+
+Release tags, in this order (the adapter modules require the root module at `v0.2.0`; their
+in-tree `replace` directive only applies to local development, so the root tag must exist
+before the adapter tags are pushed):
+
+1. `v0.2.0` — root module (includes the `net/http` adapter);
+2. `adapters/gin/v0.2.0`;
+3. `adapters/echo/v0.2.0`.
 
 ## License
 

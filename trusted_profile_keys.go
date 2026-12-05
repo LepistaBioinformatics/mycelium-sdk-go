@@ -3,30 +3,39 @@ package mycelium
 import (
 	"crypto/ed25519"
 	"encoding/json"
-	"strings"
+
+	"filippo.io/mldsa"
 )
 
 // jwksSetting labels configuration errors about a published key set.
 const jwksSetting = "profile JWKS"
 
-// TrustedProfileKeys holds the Ed25519 public keys a downstream service
-// trusts, by key version (the JWS kid).
+// TrustedProfileKeys holds the public keys a downstream service trusts, by
+// key version (the JWS kid).
 //
-// It is read from the gateway profile JWKS and is immutable. The document is
-// accepted or refused as a whole: one unsafe entry (private member d, other
-// key type or curve, wrong length, non-canonical or duplicated kid) refuses
-// the set, so a verifier keeps its last valid one instead of trusting a
-// partial set.
+// It is read from the gateway profile JWKS and is immutable. One kid names
+// up to two keys, told apart by their algorithm: Ed25519 and ML-DSA-65.
+// Reading is tolerant of the document and strict with each entry: an entry
+// that is not exactly one of the two key forms (another key type, a private
+// member, a wrong length, a non-canonical kid) is skipped, so a gateway can
+// publish key types this verifier does not know yet. A kid listed twice for
+// the same algorithm is ambiguous and trusted for neither. A document with
+// no usable key is refused, so a verifier keeps its last valid set.
 type TrustedProfileKeys struct {
-	keys map[string]ed25519.PublicKey
+	classical   map[string]ed25519.PublicKey
+	postQuantum map[string]*mldsa.PublicKey
 }
 
 func emptyTrustedProfileKeys() *TrustedProfileKeys {
-	return &TrustedProfileKeys{keys: map[string]ed25519.PublicKey{}}
+	return &TrustedProfileKeys{
+		classical:   map[string]ed25519.PublicKey{},
+		postQuantum: map[string]*mldsa.PublicKey{},
+	}
 }
 
 // ParseTrustedProfileKeys parses a JWKS document ({"keys": [...]}). It
-// returns a *ProfileSignatureConfigurationError when the set is refused.
+// returns a *ProfileSignatureConfigurationError when the document is not a
+// key set or leaves no usable key.
 func ParseTrustedProfileKeys(document []byte) (*TrustedProfileKeys, error) {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(document, &top) != nil {
@@ -38,86 +47,114 @@ func ParseTrustedProfileKeys(document []byte) (*TrustedProfileKeys, error) {
 		return nil, invalidJWKS("has no keys array")
 	}
 
-	keys := map[string]ed25519.PublicKey{}
+	keys := emptyTrustedProfileKeys()
+	ambiguousClassical, ambiguousPostQuantum := map[string]bool{}, map[string]bool{}
 	for _, entry := range entries {
-		kid, key, err := parseEd25519JWK(entry)
-		if err != nil {
-			return nil, err
+		var members map[string]json.RawMessage
+		if json.Unmarshal(entry, &members) != nil || members == nil {
+			continue
 		}
-		if _, duplicated := keys[kid]; duplicated {
-			return nil, invalidJWKS("has a duplicated kid")
+		if kid, key, ok := parseEd25519JWK(members); ok {
+			trustOrMarkAmbiguous(keys.classical, ambiguousClassical, kid, key)
+		} else if kid, key, ok := parseMLDSAJWK(members); ok {
+			trustOrMarkAmbiguous(keys.postQuantum, ambiguousPostQuantum, kid, key)
 		}
-		keys[kid] = key
 	}
-	return &TrustedProfileKeys{keys: keys}, nil
+	for kid := range ambiguousClassical {
+		delete(keys.classical, kid)
+	}
+	for kid := range ambiguousPostQuantum {
+		delete(keys.postQuantum, kid)
+	}
+
+	if keys.Len() == 0 {
+		return nil, invalidJWKS("has no usable key")
+	}
+	return keys, nil
 }
 
-// Len returns the number of trusted keys.
-func (k *TrustedProfileKeys) Len() int { return len(k.keys) }
+// trustOrMarkAmbiguous trusts key under kid, remembering a kid listed twice.
+func trustOrMarkAmbiguous[Key any](keys map[string]Key, ambiguous map[string]bool, kid string, key Key) {
+	if _, listed := keys[kid]; listed {
+		ambiguous[kid] = true
+	}
+	keys[kid] = key
+}
 
-// Has reports whether kid selects a trusted key.
+// Len returns the number of trusted keys, of both algorithms.
+func (k *TrustedProfileKeys) Len() int { return len(k.classical) + len(k.postQuantum) }
+
+// Has reports whether kid selects a trusted Ed25519 key.
 func (k *TrustedProfileKeys) Has(kid string) bool {
-	_, ok := k.keys[kid]
+	_, ok := k.classical[kid]
 	return ok
 }
 
-func (k *TrustedProfileKeys) keyFor(kid string) (ed25519.PublicKey, bool) {
+// HasPostQuantum reports whether kid selects a trusted ML-DSA-65 key.
+func (k *TrustedProfileKeys) HasPostQuantum(kid string) bool {
+	_, ok := k.postQuantum[kid]
+	return ok
+}
+
+// signatureCheckFor returns the check of a raw signature over a message
+// under the key kid names for scheme, when that key is trusted.
+func (k *TrustedProfileKeys) signatureCheckFor(kid string, scheme signatureScheme) (func(message, signature []byte) bool, bool) {
 	if !IsCanonicalKeyVersion(kid) {
 		return nil, false
 	}
-	key, ok := k.keys[kid]
-	return key, ok
+
+	if scheme == postQuantumScheme {
+		key, trusted := k.postQuantum[kid]
+		return func(message, signature []byte) bool {
+			// Pure ML-DSA-65 (FIPS 204) with the empty context string.
+			return mldsa.Verify(key, message, signature, nil) == nil
+		}, trusted
+	}
+
+	key, trusted := k.classical[kid]
+	return func(message, signature []byte) bool {
+		return len(signature) == ed25519.SignatureSize && ed25519.Verify(key, message, signature)
+	}, trusted
 }
 
-// parseEd25519JWK reads one entry: kty OKP, crv Ed25519, canonical kid,
-// 32-byte unpadded Base64URL x; use and alg optional but, when present, sig
-// and EdDSA; never d. Unknown members are ignored (RFC 7517).
-func parseEd25519JWK(raw json.RawMessage) (string, ed25519.PublicKey, error) {
-	var members map[string]json.RawMessage
-	if json.Unmarshal(raw, &members) != nil || members == nil {
-		return "", nil, invalidJWKS("entry is not a JSON object")
-	}
+// parseEd25519JWK reads one Ed25519 public key: kty OKP, crv Ed25519,
+// canonical kid, 32-byte unpadded Base64URL x; use and alg optional but,
+// when present, sig and EdDSA; never d. Unknown members are ignored
+// (RFC 7517). It reports false for any other entry.
+func parseEd25519JWK(members map[string]json.RawMessage) (string, ed25519.PublicKey, bool) {
 	if _, private := members["d"]; private {
-		return "", nil, invalidJWKS("entry carries private key material (d)")
+		return "", nil, false
 	}
-
-	for _, rule := range []struct {
-		name, expected string
-		required       bool
-	}{{"kty", "OKP", true}, {"crv", "Ed25519", true}, {"use", "sig", false}, {"alg", "EdDSA", false}} {
-		if err := expectMember(members, rule.name, rule.expected, rule.required); err != nil {
-			return "", nil, err
-		}
+	if !hasMember(members, "kty", "OKP", true) ||
+		!hasMember(members, "crv", "Ed25519", true) ||
+		!hasMember(members, "use", "sig", false) ||
+		!hasMember(members, "alg", classicalAlgorithm, false) {
+		return "", nil, false
 	}
 
 	kid, ok := stringMember(members, "kid")
 	if !ok || !IsCanonicalKeyVersion(kid) {
-		return "", nil, invalidJWKS("entry kid must be a canonical positive integer")
+		return "", nil, false
 	}
-	key, err := decodeJWKPublicKey(members)
-	return kid, key, err
-}
-
-func expectMember(members map[string]json.RawMessage, name, expected string, required bool) error {
-	if _, present := members[name]; !present && !required {
-		return nil
-	}
-	if value, ok := stringMember(members, name); ok && value == expected {
-		return nil
-	}
-	return invalidJWKS("entry member " + name + " must be " + expected)
-}
-
-func decodeJWKPublicKey(members map[string]json.RawMessage) (ed25519.PublicKey, error) {
 	x, ok := stringMember(members, "x")
-	if !ok || strings.ContainsAny(x, "\r\n") {
-		return nil, invalidJWKS("entry x must be a 32-byte Base64URL key")
+	if !ok {
+		return "", nil, false
 	}
-	raw, err := segmentEncoding.DecodeString(x)
+	raw, err := decodeSegment(x)
 	if err != nil || len(raw) != ed25519.PublicKeySize {
-		return nil, invalidJWKS("entry x must be a 32-byte Base64URL key")
+		return "", nil, false
 	}
-	return ed25519.PublicKey(raw), nil
+	return kid, ed25519.PublicKey(raw), true
+}
+
+// hasMember reports whether a JWK member is the expected string; an absent
+// member passes only when it is not required.
+func hasMember(members map[string]json.RawMessage, name, expected string, required bool) bool {
+	if _, present := members[name]; !present {
+		return !required
+	}
+	value, ok := stringMember(members, name)
+	return ok && value == expected
 }
 
 func invalidJWKS(problem string) error {

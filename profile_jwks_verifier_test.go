@@ -20,7 +20,8 @@ import (
 func verifyWith(t *testing.T, verifier *ProfileSignatureVerifier, version uint32) error {
 	t.Helper()
 	profileHeader, signature := signedPair(t, version)
-	_, err := verifier.VerifyAndDecodeProfile(context.Background(), profileHeader, signature)
+	_, err := verifier.VerifyAndDecodeProfile(context.Background(),
+		SignedProfileHeaders{Profile: profileHeader, Signature: signature})
 	return err
 }
 
@@ -288,10 +289,51 @@ func TestJWKSNonCanonicalKidNeverTriggersAFetch(t *testing.T) {
 
 	// {"alg":"EdDSA","kid":"01"}
 	signature := "eyJhbGciOiJFZERTQSIsImtpZCI6IjAxIn0.e30.c2ln"
-	err := verifier.VerifyProfileSignature(context.Background(), "profile", signature)
+	err := verifier.VerifyProfileSignature(context.Background(),
+		SignedProfileHeaders{Profile: "profile", Signature: signature})
 
 	if !isRejection(err, ReasonUnknownKey) {
 		t.Fatalf("err = %v, want unknown_key", err)
+	}
+	if got := gateway.fetches.Load(); got != 1 {
+		t.Errorf("fetches = %d, want 1", got)
+	}
+}
+
+func TestJWKSDualUnknownPostQuantumKidRefetchesOnce(t *testing.T) {
+	gateway := newFakeGateway(t, 10*time.Minute, 1)
+	gateway.publishPostQuantum(1)
+	verifier := gateway.verifierWithPolicy(t, 0, ProfileSignaturePolicyDual)
+	if err := verifier.Prefetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	gateway.publishPostQuantum(1, 2)
+	_, err := verifier.VerifyAndDecodeProfile(context.Background(), dualSignedHeaders(t, 1, 2))
+
+	if err != nil {
+		t.Fatalf("verify after post-quantum rotation: %v", err)
+	}
+	if got := gateway.fetches.Load(); got != 2 {
+		t.Errorf("fetches = %d, want 2", got)
+	}
+	if !verifier.TrustsPostQuantumKey("2") || verifier.TrustsKey("2") {
+		t.Error("the refetch must trust ML-DSA-65 key 2 only")
+	}
+}
+
+func TestJWKSClassicalPolicyNeverFetchesForThePostQuantumHeader(t *testing.T) {
+	gateway := newFakeGateway(t, 10*time.Minute, 1)
+	verifier := gateway.verifier(t, 0)
+	if err := verifier.Prefetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The post-quantum header names key 2, which this gateway never published.
+	_, err := verifier.VerifyAndDecodeProfile(context.Background(), dualSignedHeaders(t, 1, 2))
+
+	if err != nil {
+		t.Fatalf("classical policy must ignore the post-quantum header: %v", err)
 	}
 	if got := gateway.fetches.Load(); got != 1 {
 		t.Errorf("fetches = %d, want 1", got)

@@ -51,6 +51,9 @@ type SignatureEnforcement struct {
 // invalid configuration fails closed with 500. ctx bounds a JWKS refresh
 // triggered by this request (the request context).
 //
+// Under the dual policy the x-mycelium-profile-signature-pq header is read
+// and required as well; under the classical policy it is never read.
+//
 // When verification is disabled and the request carries a signature, a
 // warning is logged once per process: the usual cause is a service that
 // forgot MYCELIUM_JWKS_URL.
@@ -99,13 +102,44 @@ func verifyRequestHeaders(ctx context.Context, header http.Header, verifier *Pro
 	if err != nil {
 		return nil, err
 	}
-	return verifier.VerifyAndDecodeProfile(ctx, profileHeader, signatureHeader)
+	postQuantumSignatureHeader, err := postQuantumSignatureValue(header, verifier)
+	if err != nil {
+		return nil, err
+	}
+	return verifier.VerifyAndDecodeProfile(ctx, SignedProfileHeaders{
+		Profile:              profileHeader,
+		Signature:            signatureHeader,
+		PostQuantumSignature: postQuantumSignatureHeader,
+	})
 }
 
-// singleHeaderValue returns the one value of a header, refusing duplicates.
-// Neither Base64 nor a compact JWS contains ",": a comma can only come from
-// repeated headers folded by a proxy, so it counts as a duplicate too.
+// postQuantumSignatureValue returns the post-quantum signature header, read
+// only when the policy needs it: under the classical policy the header is
+// not read at all, so nothing it carries can refuse a request the policy
+// accepts. An absent header is "" here and reported by the verifier after
+// the Ed25519 signature, whose reason wins.
+func postQuantumSignatureValue(header http.Header, verifier *ProfileSignatureVerifier) (string, error) {
+	if !verifier.Policy().RequiresPostQuantum() {
+		return "", nil
+	}
+	return atMostOneHeaderValue(header, DefaultProfileSignaturePQKey)
+}
+
+// singleHeaderValue returns the one value of a header, refusing duplicates
+// and reporting missingReason when it is absent or empty.
 func singleHeaderValue(header http.Header, name, missingReason string) (string, error) {
+	value, err := atMostOneHeaderValue(header, name)
+	if err == nil && value == "" {
+		return "", NewProfileSignatureError(missingReason)
+	}
+	return value, err
+}
+
+// atMostOneHeaderValue returns the one value of a header ("" when absent),
+// refusing duplicates. Neither Base64 nor a compact JWS contains ",": a
+// comma can only come from repeated headers folded by a proxy, so it counts
+// as a duplicate too.
+func atMostOneHeaderValue(header http.Header, name string) (string, error) {
 	values := []string{}
 	for _, value := range header.Values(name) {
 		for _, part := range strings.Split(value, ",") {
@@ -116,8 +150,8 @@ func singleHeaderValue(header http.Header, name, missingReason string) (string, 
 	if len(values) > 1 {
 		return "", NewProfileSignatureError(ReasonDuplicateHeader)
 	}
-	if len(values) == 0 || values[0] == "" {
-		return "", NewProfileSignatureError(missingReason)
+	if len(values) == 0 {
+		return "", nil
 	}
 	return values[0], nil
 }

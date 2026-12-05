@@ -22,11 +22,14 @@ const maxKeyVersion = 4_294_967_295
 // pair issued for another service is always refused. The verification
 // itself is local; only the keys are remote, cached and refreshed (see
 // Prefetch and the refresh rules on profileKeyStore). An invalid setting is
-// always an error, never "disabled". Safe for concurrent use.
+// always an error, never "disabled". MYC_PROFILE_SIGNATURE_POLICY=dual
+// additionally requires the gateway's ML-DSA-65 signature on every profile.
+// Safe for concurrent use.
 type ProfileSignatureVerifier struct {
 	store            *profileKeyStore
 	toleranceSeconds uint64
 	expectedAudience string
+	policy           ProfileSignaturePolicy
 }
 
 // VerifierOption customizes a verifier built from the environment.
@@ -56,11 +59,20 @@ func (v *ProfileSignatureVerifier) ExpectedAudience() string { return v.expected
 // JWKSURL returns the validated URL the keys are fetched from.
 func (v *ProfileSignatureVerifier) JWKSURL() string { return v.store.url }
 
-// TrustsKey reports whether kid selects a currently cached public key.
+// Policy returns which signatures every profile must carry.
+func (v *ProfileSignatureVerifier) Policy() ProfileSignaturePolicy { return v.policy }
+
+// TrustsKey reports whether kid selects a currently cached Ed25519 key.
 func (v *ProfileSignatureVerifier) TrustsKey(kid string) bool {
 	keys, _ := v.store.current()
-	_, ok := keys.keyFor(kid)
-	return ok
+	return keys.Has(kid)
+}
+
+// TrustsPostQuantumKey reports whether kid selects a currently cached
+// ML-DSA-65 key.
+func (v *ProfileSignatureVerifier) TrustsPostQuantumKey(kid string) bool {
+	keys, _ := v.store.current()
+	return keys.HasPostQuantum(kid)
 }
 
 // Prefetch downloads the key set now. Opt-in: call it after
@@ -96,6 +108,10 @@ func LoadProfileSignatureVerifierFromEnv(environ map[string]string, opts ...Veri
 	if err != nil {
 		return nil, err
 	}
+	policy, err := parsePolicy(environ)
+	if err != nil {
+		return nil, err
+	}
 	allowInsecureHTTP, err := parseInsecureSwitch(environ)
 	if err != nil {
 		return nil, err
@@ -122,6 +138,7 @@ func LoadProfileSignatureVerifierFromEnv(environ map[string]string, opts ...Veri
 		store:            newProfileKeyStore(jwksURL, options.fetcher, options.cooldown),
 		toleranceSeconds: tolerance,
 		expectedAudience: *audience,
+		policy:           policy,
 	}, nil
 }
 

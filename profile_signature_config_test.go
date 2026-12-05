@@ -127,6 +127,34 @@ func TestConfigGatewayBaseGetsTheJWKSPath(t *testing.T) {
 	}
 }
 
+func TestConfigPolicyDefaultsToClassicalAndIsTrimmed(t *testing.T) {
+	enabled := func(policy ...string) map[string]string {
+		environ := map[string]string{ProfileJWKSURLEnv: testHTTPSURL, ProfileSignatureAudienceEnv: testAudience}
+		for _, raw := range policy {
+			environ[ProfileSignaturePolicyEnv] = raw
+		}
+		return environ
+	}
+	cases := []struct {
+		environ map[string]string
+		want    ProfileSignaturePolicy
+	}{
+		{enabled(), ProfileSignaturePolicyClassical},
+		{enabled("classical"), ProfileSignaturePolicyClassical},
+		{enabled("dual"), ProfileSignaturePolicyDual},
+		{enabled(" dual\n"), ProfileSignaturePolicyDual},
+	}
+	for _, c := range cases {
+		verifier, err := loadSettings(c.environ)
+		if err != nil || verifier == nil {
+			t.Fatalf("%v: err = %v", c.environ, err)
+		}
+		if verifier.Policy() != c.want || verifier.Policy().RequiresPostQuantum() != (c.want == ProfileSignaturePolicyDual) {
+			t.Errorf("%v: policy = %q, want %q", c.environ, verifier.Policy(), c.want)
+		}
+	}
+}
+
 func TestConfigInvalidSettingsFailEvenWhenDisabled(t *testing.T) {
 	for _, environ := range []map[string]string{
 		{ProfileSignatureToleranceEnv: "0"},
@@ -136,6 +164,12 @@ func TestConfigInvalidSettingsFailEvenWhenDisabled(t *testing.T) {
 		{ProfileSignatureToleranceEnv: "9007199254740992"},
 		{ProfileSignatureAudienceEnv: "   "},
 		{ProfileJWKSAllowInsecureHTTPEnv: "maybe"},
+		{ProfileSignaturePolicyEnv: ""},
+		{ProfileSignaturePolicyEnv: "Dual"},
+		{ProfileSignaturePolicyEnv: "pq"},
+		{ProfileSignaturePolicyEnv: "post-quantum"},
+		{ProfileSignaturePolicyEnv: "off"},
+		{ProfileSignaturePolicyEnv: "true"},
 	} {
 		if _, err := loadSettings(environ); !isConfigurationError(err) {
 			t.Errorf("%v: err = %v, want configuration error", environ, err)

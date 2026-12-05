@@ -25,6 +25,11 @@ const (
 	// DefaultProfileSignatureKey carries the gateway's compact JWS (EdDSA)
 	// over the exact DefaultProfileKey value.
 	DefaultProfileSignatureKey = "x-mycelium-profile-signature"
+	// DefaultProfileSignaturePQKey carries a second compact JWS (ML-DSA-65)
+	// over the same claims as DefaultProfileSignatureKey. The gateway sends
+	// it only with postQuantumSignatures = "dual", always together with the
+	// Ed25519 one; it is read only under the dual policy.
+	DefaultProfileSignaturePQKey = "x-mycelium-profile-signature-pq"
 )
 
 // Profile signature verification settings, shared with the gateway and the
@@ -44,6 +49,9 @@ const (
 	// ProfileSignatureAudienceEnv sets the expected aud claim. Required
 	// whenever ProfileJWKSURLEnv is set.
 	ProfileSignatureAudienceEnv = "MYC_PROFILE_SIGNATURE_AUDIENCE"
+	// ProfileSignaturePolicyEnv selects which signatures are required:
+	// "classical" (default when absent) or "dual".
+	ProfileSignaturePolicyEnv = "MYC_PROFILE_SIGNATURE_POLICY"
 	// DefaultProfileSignatureToleranceSeconds is the symmetric, inclusive
 	// iat tolerance.
 	DefaultProfileSignatureToleranceSeconds uint64 = 60
@@ -54,6 +62,9 @@ const (
 	MaxProfileSignatureToleranceSeconds uint64 = 300
 	// MaxProfileSignatureBytes bounds the accepted signature header.
 	MaxProfileSignatureBytes = 4096
+	// MaxProfileSignaturePQBytes bounds the accepted post-quantum signature
+	// header (an ML-DSA-65 signature alone is 4412 Base64URL characters).
+	MaxProfileSignaturePQBytes = 8192
 	// MaxSafeTimestampSeconds is the largest integer every SDK represents
 	// exactly (2^53 - 1).
 	MaxSafeTimestampSeconds uint64 = 9_007_199_254_740_991
